@@ -537,8 +537,14 @@ function App(props: { store: DashStore; single?: Single }) {
     void quit(0, pending() ? "the new session isn't listed yet, so its tags weren't saved" : undefined);
   }
   if (props.single) void startSingle(props.single);
+  // Esc twice quickly quits from the list or the picker. The first one still does its own job
+  // there (closes a menu, clears the filter, leaves the picker). Not in a session: esc is the CLI's.
+  let lastEsc = 0;
   useKeyboard((key) => {
     if (props.single && !view() && (key.name === "escape" || key.name === "q" || (key.ctrl && key.name === "c"))) void quit(1, "canceled");
+    if (key.name !== "escape" || view()) return void (lastEsc = 0);
+    if (Date.now() - lastEsc < 500) void quit();
+    lastEsc = Date.now();
   });
 
   return (

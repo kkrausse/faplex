@@ -525,7 +525,7 @@ export function SessionList(props: {
           fallback={
             <text fg={colors.dim} wrapMode="none">
               {flash() ? `${flash()} · ` : ""}
-              {filter() ? `filter: ${filter()} · ` : ""}↑↓ move · ⏎ open · ← actions · n new · x stop+archive · r restore · R reattach · tab archived · / filter · q quit · ctrl+] back from a session
+              {filter() ? `filter: ${filter()} · ` : ""}↑↓ move · ⏎ open · ← actions · n new · x stop+archive · r restore · R reattach · tab archived · / filter · q or esc esc quit · ctrl+] back from a session
             </text>
           }
         >
