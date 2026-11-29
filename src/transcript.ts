@@ -113,7 +113,8 @@ export async function tail(machine: (id: string) => Machine, cmd: Extract<Comman
   }
   // --json: whole messages, for programs (faplex-web's reading view), as one JSON array.
   if (cmd.json) {
-    process.stdout.write(JSON.stringify(messages.slice(-cmd.n)) + "\n");
+    // Wait for the write: the process exits right after, and a pipe takes ~128 kB before that.
+    await new Promise<void>((done) => process.stdout.write(JSON.stringify(messages.slice(-cmd.n)) + "\n", () => done()));
     return 0;
   }
   for (const msg of messages.slice(-cmd.n)) {
