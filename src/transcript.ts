@@ -11,7 +11,10 @@ import { parseKey } from "./session.ts";
 export type Message = { role: "user" | "agent"; at: number; text: string };
 
 // Enough for the last messages of a long session without reading a transcript of hundreds of MB.
+// --json (the reading view, which keeps some hundreds of messages) looks much further back: tool
+// results with pictures make a few messages span tens of MB. Their lines are dropped on the host.
 const TAIL_BYTES = 4_000_000;
+const JSON_TAIL_BYTES = 64_000_000;
 /** Longer messages are cut, with a note saying how much: `tail` is for skimming. */
 const MAX_CHARS = 2000;
 
@@ -66,7 +69,7 @@ export function opencodeMessages(data: readonly any[]): Message[] {
     .reverse();
 }
 
-const claudeTail = (m: Machine, id: string) =>
+const claudeTail = (m: Machine, id: string, bytes: number) =>
   Effect.gen(function* () {
     // A background session's key carries its job id; the transcript is named by the session id.
     const agents = yield* exec(m, ["claude", "agents", "--json", "--all"]);
@@ -75,7 +78,7 @@ const claudeTail = (m: Machine, id: string) =>
       entries = JSON.parse(agents.stdout);
     } catch {}
     const sid = entries.find((e) => e.id === id || e.sessionId === id)?.sessionId ?? id;
-    const out = yield* sh(m, `for f in "$HOME"/.claude/projects/*/${q(`${sid}.jsonl`)}; do [ -f "$f" ] && exec tail -c ${TAIL_BYTES} "$f"; done; echo "no transcript for ${sid}" >&2; exit 1`, { timeout: 30_000 });
+    const out = yield* sh(m, `for f in "$HOME"/.claude/projects/*/${q(`${sid}.jsonl`)}; do [ -f "$f" ] && { tail -c ${bytes} "$f" | grep -av '"type":"tool_result"'; exit 0; }; done; echo "no transcript for ${sid}" >&2; exit 1`, { timeout: 30_000 });
     if (out.code !== 0) return yield* fail("failed", out.stderr.trim() || `tail exited ${out.code}`);
     return claudeMessages(out.stdout);
   });
@@ -103,7 +106,7 @@ export async function tail(machine: (id: string) => Machine, cmd: Extract<Comman
   let messages: Message[];
   try {
     const m = machine(k.machine);
-    messages = await Effect.runPromise(k.harness === "claude" ? claudeTail(m, k.id) : opencodeTail(m, k.id));
+    messages = await Effect.runPromise(k.harness === "claude" ? claudeTail(m, k.id, cmd.json ? JSON_TAIL_BYTES : TAIL_BYTES) : opencodeTail(m, k.id));
   } catch (e) {
     process.stderr.write(`faplex: ${e instanceof Error ? e.message : String(e)}\n`);
     return 1;
