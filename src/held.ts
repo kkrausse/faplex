@@ -3,8 +3,8 @@
 // over a Unix socket (owner-only), one connection per open: the program writes a JSON header line
 // ({ key, cols, rows, typed? }), then the raw keys; it gets the session's output back, and the
 // connection ends when the session is left (ctrl+], or ← at an empty prompt). Window size and
-// "warm this one up" come as JSON lines on `watch`'s stdin. Only sessions `watch` lists can be
-// opened, with the command it lists for them: nothing a connection sends is run.
+// "warm this one up" come as JSON lines on `watch`'s stdin. Only sessions `watch` lists or
+// started itself can be opened, with the command it has for them: nothing a connection sends is run.
 //
 // The client handling follows the dashboard's (main.tsx): a hidden shadow screen for the ←
 // check, the harness's terminal modes undone on leaving and re-applied on opening, Claude's
@@ -16,8 +16,9 @@ import { createServer, type Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import type { Config } from "./config.ts";
 import { on, type Machine } from "./machines.ts";
-import { CLEAR, createModes, createShadow, isBackInput, isLeftInput, type Modes, type Shadow } from "./passthrough.ts";
+import { ATTACHING, CLEAR, createKeys, createModes, createShadow, logAgentsView, openedAgentsView, readyOnOutput, type Keys, type Modes, type Shadow } from "./passthrough.ts";
 import type { Harness } from "./session.ts";
+import { STATE_DIR } from "./paths.ts";
 
 export type Open = { cmd: string[]; cwd: string };
 
@@ -34,7 +35,7 @@ type Pane = {
   note?: string;
   tail: string;
   ready: boolean;
-  held: Buffer[];
+  keys: Keys;
   cap?: Timer;
   buffered?: Uint8Array[];
   boxAt?: number;
@@ -45,21 +46,14 @@ type Pane = {
   startedAt: number;
 };
 
-const READY_CAP_MS = 3000;
-const MENU_QUIET_MS = 300;
-const BOX_QUIET_MS = 80;
-// A working Claude never goes quiet.
-const BOX_CAP_MS = 400;
 /** A warmed client nobody opened is closed sooner than one that was looked at. */
 const WARM_UNUSED_MS = 2 * 60_000;
-const ATTACHING = "\x1b[2mattaching…\x1b[0m\r";
 
 const socketPath = () => {
-  const dir = `${homedir()}/.local/state/faplex`;
-  const path = `${dir}/watch-${process.pid}.sock`;
+  const path = `${STATE_DIR}/watch-${process.pid}.sock`;
   // Unix socket paths are capped at ~104 bytes on macOS.
   if (path.length < 100) {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
     return path;
   }
   return `${tmpdir()}/faplex-watch-${process.pid}.sock`;
@@ -76,6 +70,9 @@ export function createHeld(config: Config, machine: (id: string) => Machine, loo
   };
   const send = (p: Pane, data: Uint8Array | string) => void (p.exited === undefined && p.proc.terminal?.write(data));
 
+  /** Into the input box, unsent: as one paste when the CLI takes those. */
+  const paste = (p: Pane, text: string) => send(p, p.modes.on("2004") ? `\x1b[200~${text}\x1b[201~` : text);
+
   function markReady(p: Pane) {
     if (p.ready) return;
     clearTimeout(p.cap);
@@ -84,11 +81,11 @@ export function createHeld(config: Config, machine: (id: string) => Machine, loo
     p.buffered = undefined;
     if (p.shown) {
       if (buffered) p.shown.write(Buffer.concat(["\r\x1b[2K", ...buffered].map((d) => Buffer.from(d))));
-      if (p.typed) send(p, p.modes.on("2004") ? `\x1b[200~${p.typed}\x1b[201~` : p.typed);
-      for (const d of p.held) send(p, d);
+      if (p.typed) paste(p, p.typed);
+      p.keys.flush();
     }
     p.typed = undefined;
-    p.held = [];
+    p.keys.clear();
   }
 
   function spawn(key: string, open: Open, rows: number): Pane {
@@ -96,9 +93,15 @@ export function createHeld(config: Config, machine: (id: string) => Machine, loo
     const harness = key.slice(key.indexOf("/") + 1, key.indexOf(":", key.indexOf("/"))) as Harness;
     const decoder = new TextDecoder();
     const p: Pane = {
-      key, harness, open, proc: undefined!, shadow: createShadow(size.cols, rows), modes: createModes(), tail: "", ready: false, held: [],
+      key, harness, open, proc: undefined!, shadow: createShadow(size.cols, rows), modes: createModes(), tail: "", ready: false, keys: undefined!,
       buffered: harness === "claude" ? [] : undefined, startedAt: Date.now(),
     };
+    p.keys = createKeys({
+      shadow: p.shadow,
+      phase: () => (p.exited !== undefined ? "exited" : p.ready ? "ready" : "attaching"),
+      send: (d) => send(p, d),
+      leave: () => leave(p),
+    });
     p.proc = Bun.spawn(on(m, open.cmd, { cwd: open.cwd, tty: true }), {
       cwd: !m.ssh && existsSync(open.cwd) ? open.cwd : homedir(),
       env: { ...process.env, COLORTERM: "truecolor" },
@@ -112,20 +115,15 @@ export function createHeld(config: Config, machine: (id: string) => Machine, loo
           const text = decoder.decode(d, { stream: true });
           p.tail = (p.tail + text).slice(-2000);
           p.modes.track(text);
-          // Claude turns on bracketed paste before its input box is drawn (see main.tsx).
-          if (!p.ready) {
-            const paste = p.modes.on("2004");
-            if (paste && !p.buffered) markReady(p);
-            else if (paste) {
-              // Claude clears and redraws a few times as it starts: wait for that to go quiet, so
-              // the screen is painted once. Without a box (a menu, a question) wait longer.
-              const box = p.shadow.claudeInput() !== undefined;
-              if (box) p.boxAt ??= Date.now();
-              clearTimeout(p.cap);
-              if (p.boxAt !== undefined && Date.now() - p.boxAt >= BOX_CAP_MS) markReady(p);
-              else p.cap = setTimeout(() => markReady(p), box ? BOX_QUIET_MS : MENU_QUIET_MS);
-            } else p.cap ??= setTimeout(() => markReady(p), READY_CAP_MS);
+          // A ← got through to an empty prompt after all and Claude swapped the session for its
+          // agents view. It was meant to leave, so leave, and attach afresh next time.
+          if (harness === "claude" && openedAgentsView(p.tail, text.length)) {
+            logAgentsView(key, p.keys);
+            leave(p);
+            return drop(p);
           }
+          p.keys.output();
+          if (!p.ready) readyOnOutput(p, () => markReady(p));
         },
       },
     });
@@ -152,7 +150,7 @@ export function createHeld(config: Config, machine: (id: string) => Machine, loo
     if (!socket) return;
     p.shown = undefined;
     p.shownAt = Date.now();
-    p.held = [];
+    p.keys.clear();
     socket.end(p.modes.undo());
     if (p.exited !== undefined) drop(p);
     else fit(p, Math.max(1, size.rows - 1));
@@ -170,22 +168,13 @@ export function createHeld(config: Config, machine: (id: string) => Machine, loo
     } else socket.write(`${p.tail}\r\n\x1b[0m\x1b[33m[faplex] ${p.note} · ctrl+] or ← to go back\x1b[0m\r\n`);
   }
 
-  function input(p: Pane, data: Buffer) {
-    const text = data.toString("latin1");
-    const empty = p.exited !== undefined || (!p.ready && p.held.length === 0) || (p.ready && p.shadow.atPromptStart());
-    if (isBackInput(text) || (isLeftInput(text) && empty)) return leave(p);
-    if (p.exited !== undefined) return;
-    if (!p.ready) return void p.held.push(data);
-    send(p, data);
-  }
-
   const path = socketPath();
   rmSync(path, { force: true });
   const server = createServer((socket) => {
     let pane: Pane | undefined;
     let header = Buffer.alloc(0);
     socket.on("data", (chunk: Buffer) => {
-      if (pane) return input(pane, chunk);
+      if (pane) return pane.keys.input(chunk);
       header = Buffer.concat([header, chunk]);
       const nl = header.indexOf(10);
       if (nl === -1) return;
@@ -203,12 +192,12 @@ export function createHeld(config: Config, machine: (id: string) => Machine, loo
       if (known?.exited !== undefined) drop(known);
       pane = panes.get(h.key) ?? spawn(h.key, open, size.rows);
       if (h.typed) {
-        if (pane.ready) send(pane, pane.modes.on("2004") ? `\x1b[200~${h.typed}\x1b[201~` : h.typed);
+        if (pane.ready) paste(pane, h.typed);
         else pane.typed = h.typed;
       }
       show(pane, socket);
       const rest = header.subarray(nl + 1);
-      if (rest.length) input(pane, rest);
+      if (rest.length) pane.keys.input(rest);
     });
     // The reader went away without leaving (it quit, or crashed): the client stays, hidden.
     socket.on("close", () => {

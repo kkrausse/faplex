@@ -2,10 +2,9 @@
 // dashboard has it too: the machine × harness of the last new session, and the start directory
 // last used on each machine. A missing or unreadable file means no defaults.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import type { Pick } from "./new-session.tsx";
+import { STATE_DIR } from "./paths.ts";
 
-const STATE_DIR = `${homedir()}/.local/state/faplex`;
 const FILE = `${STATE_DIR}/last-pick.json`;
 
 export type Remembered = { pick?: Pick; dirs: Record<string, string> };

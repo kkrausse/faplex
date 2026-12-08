@@ -9,6 +9,7 @@ import type { Harness } from "./session.ts";
 import { dirKey, loadRemembered } from "./last-pick.ts";
 import { sourceKey, type DashStore } from "./store.ts";
 import { colors, providerColor, spinner } from "./theme.ts";
+import { message } from "./errors.ts";
 
 export type Pick = { machine: string; harness: Harness };
 
@@ -52,7 +53,7 @@ export function NewSession(props: {
     try {
       await props.onPick(p, dir(), prompt().trim() || undefined);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(message(e));
     }
     setStarting(false);
   }

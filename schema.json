@@ -16,7 +16,7 @@
           },
           "short": {
             "type": "string",
-            "description": "Shorter name for list rows; the footer and the new-session picker keep `id`."
+            "description": "Shorter name for list rows; the footer and the new-session picker keep `id`. Empty hides the name there."
           },
           "ssh": {
             "type": "string",
@@ -46,13 +46,13 @@
       "type": "number",
       "exclusiveMinimum": 0,
       "description": "A finished session untouched for this many hours moves to Archived: how quickly Finished empties.",
-      "default": 24
+      "default": 504
     },
     "keepArchiveAfterHours": {
       "type": "number",
       "exclusiveMinimum": 0,
       "description": "archiveAfterHours for a session tagged `keep` (faplex new --tag keep), in `watch` and `ls`.",
-      "default": 120
+      "default": 1008
     },
     "closeHiddenAfterMinutes": {
       "type": "number",

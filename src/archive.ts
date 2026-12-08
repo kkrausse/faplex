@@ -40,14 +40,16 @@ export const setMark = (m: Machine, key: string, archived: boolean) =>
 // Stopping a session touches it once more just after the mark is written; that is not new activity.
 const SETTLE = 30_000;
 
+export type ArchivedBy = "harness" | "mark" | "age";
+
 /**
  * Harness archive, a dashboard mark with nothing happening since, or finished and untouched for
  * `after` ms (`archiveAfterHours` in the config) unless explicitly restored.
  */
-export function isArchived(s: Session, marks: Marks | undefined, now: number, after: number): boolean {
+export function archivedBy(s: Session, marks: Marks | undefined, now: number, after: number): ArchivedBy | undefined {
   const mark = marks?.[markKey(s)];
-  if (s.archived || mark === true) return true;
-  if (typeof mark === "number" && s.updatedAt <= mark + SETTLE) return true;
-  if (mark === false || s.status === "needs" || s.status === "working") return false;
-  return now - s.updatedAt > after;
+  if (s.archived) return "harness";
+  if (mark === true || (typeof mark === "number" && s.updatedAt <= mark + SETTLE)) return "mark";
+  if (mark === false || s.status === "needs" || s.status === "working") return undefined;
+  return now - s.updatedAt > after ? "age" : undefined;
 }

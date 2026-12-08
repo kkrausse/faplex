@@ -13,6 +13,7 @@ import { hasStarted, sessionKey, type Session } from "./session.ts";
 import { sourceKey, type DashStore } from "./store.ts";
 import { addTags } from "./tags.ts";
 import { defaultDir } from "./watch.ts";
+import { message } from "./errors.ts";
 
 const WAIT_MS = 30_000;
 export const NEEDS_TRUST = 3;
@@ -41,7 +42,7 @@ export async function startInBackground(store: DashStore, cmd: Extract<Command, 
   try {
     l = await store.launch(m.id, cmd.harness, dir, cmd.prompt);
   } catch (e) {
-    return fail(e instanceof Error ? e.message : String(e));
+    return fail(message(e));
   }
   if ("trust" in l) {
     process.stderr.write(`faplex: ${dir} needs its trust prompt answered\n`);
@@ -50,7 +51,7 @@ export async function startInBackground(store: DashStore, cmd: Extract<Command, 
   const claim = l.claim;
   const find = (): Session | undefined =>
     store.rows(cmd.harness).find((s) => s.machine === m.id && ("id" in claim ? s.id === claim.id : s.cwd === claim.firstNewIn && !known.has(s.key)));
-  if ("id" in claim) addTags(sessionKey(m.id, cmd.harness, claim.id), cmd.tags);
+  if ("id" in claim) addTags(sessionKey(m.id, cmd.harness, claim.id), cmd);
 
   // Claude's `--bg` and OpenCode's service already run the session; Codex takes its prompt from its CLI.
   const client =
@@ -71,7 +72,7 @@ export async function startInBackground(store: DashStore, cmd: Extract<Command, 
   client?.kill();
   const s = find();
   if (!ok || !s) return fail(exited !== undefined ? `${l.cmd.join(" ")} exited ${exited}` : `${cmd.harness} session not listed after ${WAIT_MS / 1000}s`);
-  addTags(s.key, cmd.tags);
+  addTags(s.key, cmd);
   process.stdout.write(`${s.key}\n`);
   return 0;
 }

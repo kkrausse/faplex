@@ -14,6 +14,7 @@ import type { Command } from "./cli.ts";
 import { on, q, sh, type Machine } from "./machines.ts";
 import { createModes, createShadow } from "./passthrough.ts";
 import { parseKey } from "./session.ts";
+import { message } from "./errors.ts";
 
 const COLS = 120;
 const ROWS = 40;
@@ -88,7 +89,7 @@ async function sendClaude(m: Machine, id: string, text: string): Promise<string 
 const sendOpencode = (m: Machine, id: string, text: string) =>
   Effect.runPromise(sh(m, `opencode api post ${q(`/api/session/${id}/prompt`)} --data ${q(JSON.stringify({ text }))}`, { timeout: 30_000 })).then(
     (out) => (out.code === 0 ? undefined : out.stderr.trim() || `opencode prompt exited ${out.code}`),
-    (e) => (e instanceof Error ? e.message : String(e)),
+    message,
   );
 
 export async function send(machine: (id: string) => Machine, cmd: Extract<Command, { kind: "send" }>): Promise<number> {

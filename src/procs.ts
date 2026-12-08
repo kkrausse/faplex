@@ -1,9 +1,9 @@
 // Every running dashboard leaves a file named after its pid in ~/.local/state/faplex/run, so
 // `faplex ps` can list them and `faplex kill` can end the ones whose terminal is gone.
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { STATE_DIR } from "./paths.ts";
 
-const RUN_DIR = `${homedir()}/.local/state/faplex/run`;
+const RUN_DIR = `${STATE_DIR}/run`;
 
 export function register() {
   mkdirSync(RUN_DIR, { recursive: true });

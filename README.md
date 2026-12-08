@@ -89,7 +89,7 @@ To keep them, `~/.config/faplex/config.json`, every key optional:
     { "ssh": "devbox", "dir": "~/src", "short": "dev" },
     { "ssh": "pi" }
   ],
-  "archiveAfterHours": 24,
+  "archiveAfterHours": 504,
   "closeHiddenAfterMinutes": 15,
   "uploadDrops": false,
   "opencodeMini": false
@@ -105,9 +105,9 @@ To keep them, `~/.config/faplex/config.json`, every key optional:
   - `color`: label color for the host (hex); defaults to a palette color by position in the list.
   - `path`: extra PATH entries on the host. `~/.local/bin`, `~/.bun/bin` and
     `~/.opencode/bin` are always added, since non-interactive ssh skips `.bashrc`.
-- `archiveAfterHours` (default 24): a finished session untouched for this long moves to
+- `archiveAfterHours` (default 504, three weeks): a finished session untouched for this long moves to
   Archived. This is the knob for how quickly Finished empties.
-- `keepArchiveAfterHours` (default 120): the same for a session tagged `keep`, in `watch` and `ls`.
+- `keepArchiveAfterHours` (default 1008, six weeks): the same for a session tagged `keep`, in `watch` and `ls`.
 - `closeHiddenAfterMinutes` (default 15): how long a session client you aren't looking at is
   kept before it is closed.
 - `uploadDrops` (default false): with a remote session open, a pasted or dropped path to a local
@@ -132,7 +132,7 @@ Sections: **Working**, **Needs input**, **Finished** (done, failed, interrupted,
 since the last update). A `⑂` or `$` after the status mark means subagents or a shell are still
 running behind the row (Claude only so far): a question asked with a dev server up is still
 Needs input, and a finished turn with one left running is still Finished. A session is archived when its harness archived it, you archived it
-here, or it has been finished and untouched for 24 hours (`archiveAfterHours`). Archiving here is not final: opening
+here, or it has been finished and untouched for three weeks (`archiveAfterHours`). Archiving here is not final: opening
 the session, or anything happening in it afterwards, brings it back. Unprompted drafts are hidden.
 
 Failed turns are at the top of Finished. A line above the list appears when something needs
@@ -199,23 +199,36 @@ the machines in the config file.
 - `faplex watch --json` prints the whole list as one JSON line, again on every change: the
   machines with the start dir a new session there defaults to, each machine × harness with its
   problem if any (so a picker can grey out what is missing), the last machine × harness picked,
-  and every session with its status, `archived` as the dashboard counts it, and its `tags`. A
-  session tagged `keep` ages into the archive after `keepArchiveAfterHours` (default 120)
+  and every session with its status, `archived` as the dashboard counts it, its `tags`, and
+  the `label` and `meta` it was started with, if any, plus what the dashboard's list shows
+  for it (section, order, badge, title, status line and color, whether it is hidden or stale,
+  and why it is archived; the fields are listed at the top of `src/watch.ts`), so a reader
+  draws the same rows without deciding any of it again. A
+  session tagged `keep` ages into the archive after `keepArchiveAfterHours` (default 1008, six weeks)
   here and in `ls`, not `archiveAfterHours`. It
   quits when its stdin closes. It also keeps the clients of sessions opened through it, so
   reopening one is a repaint: the line carries a `socket` (owner-only Unix socket); connect,
   write `{"key","cols","rows"}` and a newline, then relay raw keys in and output out until
   the connection ends (the session was left). Only sessions it lists can be opened, with the
   command it lists. On stdin it takes `{"size":{"cols","rows"}}` for your terminal and
-  `{"warm":"<key>"}` to attach a client before it is opened. Hidden clients close after
+  `{"warm":"<key>"}` to attach a client before it is opened, and
+  `{"new":{"req","machine","harness","dir","prompt"?,"tags"?,"label"?,"meta"?}}` to start a
+  session without a second `faplex new` process loading the list again. It answers with a line
+  `{"reply":{"req","key"}}` (or `"trust":true`, or `"error"`); a Claude session can be opened
+  as soon as that arrives. The snapshot's `features` lists `"new"` when this is supported. Hidden clients close after
   `closeHiddenAfterMinutes`, warmed ones never opened after two minutes.
 - `faplex open <key>` opens one session by its `machine/harness:id` key, exactly like opening a
   row, and exits on ctrl+] or ← at an empty prompt. Run it with the terminal handed over.
   `--open <json>` passes the session's `open` from `watch`, so it attaches at once instead of
   waiting for the first listing (seconds with many Claude sessions).
-- `faplex new --machine <id> --harness <h> [--dir <dir>] [--prompt <text>] [--tag <tag>]...`
+- `faplex new --machine <id> --harness <h> [--dir <dir>] [--prompt <text>] [--tag <tag>]...
+  [--label <text>] [--meta <key>=<value>]...`
   starts a session the way the new-session picker does and opens it like `open`. Tags are
-  free text (a ticket id, say) kept in `~/.local/state/faplex/tags.json` and listed by `watch`.
+  free text to find the session by (a ticket id, say). `--label` is its display name: the
+  dashboard shows it as a badge before the title, and falls back to the first tag. `--meta`
+  is free-form data for the program that started it; faplex stores and lists it, nothing
+  more. All three are kept in `~/.local/state/faplex/tags.json` and listed by `watch` and
+  `ls --json`.
   Without `--dir`, the picker's default for that machine is used. With `--background` it
   returns once the session is listed and working instead of opening it.
 

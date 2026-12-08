@@ -6,13 +6,13 @@ import { createStore, reconcile } from "solid-js/store";
 import { Duration, Effect, Fiber, Schedule, Stream } from "effect";
 import type { Harness, Session } from "./session.ts";
 import { HARNESSES } from "./session.ts";
-import { QUIET, fail, type SourceError } from "./errors.ts";
+import { QUIET, fail, type SourceError, message } from "./errors.ts";
 import type { Config } from "./config.ts";
 import { expand, home, type Machine } from "./machines.ts";
 import { claudeSessions, hostFeed, launchClaude, stopClaude } from "./claude.ts";
 import { launchOpencode, launchOpencodeMini, opencodeSessions } from "./opencode.ts";
 import { codexSessions, launchCodex } from "./codex.ts";
-import { isArchived, parseMarks, setMark, markKey, type Mark, type Marks } from "./archive.ts";
+import { archivedBy as markArchivedBy, parseMarks, setMark, markKey, type ArchivedBy, type Mark, type Marks } from "./archive.ts";
 import type { Claim } from "./session.ts";
 import { HOST_COLORS } from "./theme.ts";
 
@@ -158,10 +158,13 @@ export function createDashStore(config: Config, quickFirst = true) {
     writes.set(s.machine, next.catch(() => {}));
     return next;
   };
-  const archivedOf = (s: Session, now = Date.now(), keep = false) => {
-    const a = state.archiving[s.key];
-    return (!!a && a.failed === undefined) || isArchived(s, state.marks[s.machine], now, keep ? config.keepArchiveAfterMs : config.archiveAfterMs);
-  };
+  // The one way out of the archive: without clearing `archiving`, a failed stop outlives the restore.
+  const restore = (s: Session): Promise<void> => mark(s, false).then(() => setState("archiving", s.key, undefined!));
+  const stopping = (s: Session) => !!state.archiving[s.key] && state.archiving[s.key]!.failed === undefined;
+  /** `keep`: the session is tagged to age out after `keepArchiveAfterHours` instead. */
+  const archivedBy = (s: Session, now = Date.now(), keep = false): ArchivedBy | undefined =>
+    stopping(s) ? "mark" : markArchivedBy(s, state.marks[s.machine], now, keep ? config.keepArchiveAfterMs : config.archiveAfterMs);
+  const archivedOf = (s: Session, now = Date.now(), keep = false) => archivedBy(s, now, keep) !== undefined;
 
   return {
     state,
@@ -170,6 +173,14 @@ export function createDashStore(config: Config, quickFirst = true) {
     machine,
     /** Archived, counting a session that is being archived right now. */
     archivedOf,
+    /** Why it is archived, if it is. */
+    archivedBy,
+    /** Its stop and archive are running right now. */
+    stopping,
+    /** The stop error of an archived session that is still running. */
+    stopFailed: (s: Session) => (s.stoppable ? state.archiving[s.key]?.failed : undefined),
+    /** A source with a failure keeps its last known rows; nothing says they still hold. */
+    stale: (s: Pick<Session, "machine" | "harness">) => !!state.sources[sourceKey(s.machine, s.harness)]?.problem,
     /** The machine this dashboard runs on: the one without `ssh`. */
     here: machines.find((m) => !m.ssh)!.id,
     start: () => void (fiber = Effect.runFork(program)),
@@ -195,8 +206,6 @@ export function createDashStore(config: Config, quickFirst = true) {
     /** End whatever is still running in the session, so nothing can start it again unprompted. */
     stopSession,
     rows: (h?: Harness) => Object.values(state.sources).flatMap((s) => (!h || s.harness === h ? s.rows : [])),
-    /** Write a dashboard archive mark on the session's own host. */
-    mark,
     /**
      * Stop the session, then mark it. It is archived either way: resolves with the stop's error
      * when that failed (the session is still running and `x` again retries), and rejects only
@@ -207,7 +216,7 @@ export function createDashStore(config: Config, quickFirst = true) {
       setState("archiving", s.key, { failed: undefined });
       const failed = await stopSession(s).then(
         () => undefined,
-        (e) => (e instanceof Error ? e.message : String(e)),
+        message,
       );
       try {
         await mark(s, true);
@@ -218,11 +227,12 @@ export function createDashStore(config: Config, quickFirst = true) {
       setState("archiving", s.key, failed === undefined ? undefined! : { failed });
       return failed;
     },
+    /** Bring a session back from the dashboard's archive; a failed stop's error goes with it. */
+    restore,
     /** Opening a session brings it back from the archive (not from the harness's own archive). */
     reopened: (s: Session) => {
       if (!s.id || s.archived || !archivedOf(s)) return;
-      setState("archiving", s.key, undefined!);
-      mark(s, false).catch(() => {});
+      restore(s).catch(() => {});
     },
     /** With `prompt`, the session starts on it instead of waiting at an empty one. */
     launch: (machineId: string, h: Harness, dir: string, prompt?: string): Promise<Launch> => {

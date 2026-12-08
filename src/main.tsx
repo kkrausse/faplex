@@ -8,7 +8,7 @@ import { dirKey, loadRemembered, remember } from "./last-pick.ts";
 import { SessionList } from "./list.tsx";
 import { on } from "./machines.ts";
 import { remoteDrops } from "./drop.ts";
-import { CLEAR, createModes, createShadow, createTitles, isBackInput, isLeftInput, type Modes, type Shadow, type Titles } from "./passthrough.ts";
+import { ATTACHING, CLEAR, createKeys, createModes, createShadow, createTitles, logAgentsView, openedAgentsView, readyOnOutput, type Keys, type Modes, type Shadow, type Titles } from "./passthrough.ts";
 import { hasStarted, sessionKey, type Claim, type Session } from "./session.ts";
 import { colors } from "./theme.ts";
 import { register } from "./procs.ts";
@@ -21,6 +21,7 @@ import { listOnce } from "./ls.ts";
 import { tail } from "./transcript.ts";
 import { send } from "./send.ts";
 import { sourceKey } from "./store.ts";
+import { message } from "./errors.ts";
 
 const cmd = parseCommand(process.argv.slice(2));
 // A session pane run by another program (`open`, `new`), `tail` and `send` only need the session's machine.
@@ -69,28 +70,22 @@ type Client = {
   shownAt: number;
   /** Tail of the output, to explain a failed ssh. */
   tail: string;
-  /** False until the CLI takes keys; keys typed before then wait in `held`. */
+  /** False until the CLI takes keys; keys typed before then wait in `keys`. */
   ready: boolean;
-  held: Buffer[];
+  keys: Keys;
   cap?: Timer;
   /** Claude's output until it is ready, written out in one go then, so it opens fully drawn. */
   buffered?: Uint8Array[];
   /** When Claude's input box was first seen. */
   boxAt?: number;
+  /** Pasted into the input box, unsent, once the CLI's screen goes quiet (`faplex new --typed`). */
+  typed?: string;
+  typedTimer?: Timer;
 };
 
-// A newly attached CLI takes keys once it turns on bracketed paste. OpenCode and Codex do that first
-// thing. Claude turns it on before its input box is drawn, and ← there opens Claude's own agents
-// view, so Claude also has to have drawn the box. Nothing is typed to find out: Claude takes keys
-// as soon as the box shows. It is ready once its output has been quiet for BOX_QUIET_MS after that
-// (BOX_CAP_MS at most), or for MENU_QUIET_MS when it shows a menu instead of its box. READY_CAP_MS (from the first output) covers a CLI that never turns
-// on bracketed paste.
-const READY_CAP_MS = 3000;
-const MENU_QUIET_MS = 300;
-const BOX_QUIET_MS = 80;
-// A working Claude never goes quiet.
-const BOX_CAP_MS = 400;
-const ATTACHING = "\x1b[2mattaching…\x1b[0m\r";
+// A CLI can look ready before its input box takes text: OpenCode drops a paste sent 400 ms after
+// its screen settles, and takes one sent after 1.5 s.
+const TYPED_QUIET_MS = 1500;
 
 const size = () => ({ cols: process.stdout.columns || 80, rows: process.stdout.rows || 24 });
 
@@ -146,17 +141,7 @@ function App(props: { store: DashStore; single?: Single }) {
 
   // Keys go to the CLI untouched, except the ones that leave: ctrl+] anywhere, and ← when the
   // cursor sits at an empty prompt.
-  const onInput = (data: Buffer) => {
-    const c = view();
-    if (!c) return;
-    const input = data.toString("latin1");
-    // Still attaching with nothing typed: ← can only mean leave.
-    const empty = c.exited !== undefined || (!c.ready && c.held.length === 0) || (c.ready && c.shadow.atPromptStart());
-    if (isBackInput(input) || (isLeftInput(input) && empty)) return back();
-    if (c.exited !== undefined) return;
-    if (!c.ready) return void c.held.push(data);
-    c.send(data);
-  };
+  const onInput = (data: Buffer) => view()?.keys.input(data);
   const onResize = () => {
     const c = view();
     if (c?.exited === undefined) fit(c, size().rows);
@@ -174,7 +159,7 @@ function App(props: { store: DashStore; single?: Single }) {
     if (prev) {
       prev.shownAt = now;
       // Keys held while it was attaching were for that screen.
-      prev.held = [];
+      prev.keys.clear();
       process.stdin.off("data", onInput);
       process.stdout.off("resize", onResize);
       process.stdout.write(prev.modes.undo());
@@ -240,15 +225,21 @@ function App(props: { store: DashStore; single?: Single }) {
     if (view() === c) {
       // Over the "attaching…" line, at the top left where the CLI's output starts.
       if (buffered && !quitting) process.stdout.write(Buffer.concat(["\r\x1b[2K", ...buffered].map((d) => Buffer.from(d))));
-      for (const d of c.held) c.send(d);
+      c.keys.flush();
     }
-    c.held = [];
+    c.keys.clear();
   }
 
   function spawn(s: Session, rows = size().rows): Client {
     const m = props.store.machine(s.machine);
     const { cols } = size();
-    const c: Client = { session: s, proc: undefined!, send: undefined!, shadow: createShadow(cols, rows), modes: createModes(), titles: createTitles(TITLE), shownAt: Date.now(), tail: "", ready: false, held: [], buffered: s.harness === "claude" ? [] : undefined };
+    const c: Client = { session: s, proc: undefined!, send: undefined!, shadow: createShadow(cols, rows), modes: createModes(), titles: createTitles(TITLE), shownAt: Date.now(), tail: "", ready: false, keys: undefined!, buffered: s.harness === "claude" ? [] : undefined };
+    c.keys = createKeys({
+      shadow: c.shadow,
+      phase: () => (c.exited !== undefined ? "exited" : c.ready ? "ready" : "attaching"),
+      send: (d) => c.send(d),
+      leave: () => void (view() === c && back()),
+    });
     const decoder = new TextDecoder();
     // Store values are proxies; Bun.spawn needs a plain array.
     const cmd = on(m, [...s.open!.cmd], { cwd: s.open!.cwd, tty: true });
@@ -266,18 +257,24 @@ function App(props: { store: DashStore; single?: Single }) {
           const text = decoder.decode(d, { stream: true });
           c.tail = (c.tail + text).slice(-2000);
           c.modes.track(text);
-          if (!c.ready) {
-            const paste = c.modes.on("2004");
-            if (paste && !c.buffered) markReady(c);
-            else if (paste) {
-              // Claude clears and redraws a few times as it starts: wait for that to go quiet, so
-              // the screen is painted once. Without a box (a menu, a question) wait longer.
-              const box = c.shadow.claudeInput() !== undefined;
-              if (box) c.boxAt ??= Date.now();
-              clearTimeout(c.cap);
-              if (c.boxAt !== undefined && Date.now() - c.boxAt >= BOX_CAP_MS) markReady(c);
-              else c.cap = setTimeout(() => markReady(c), box ? BOX_QUIET_MS : MENU_QUIET_MS);
-            } else c.cap ??= setTimeout(() => markReady(c), READY_CAP_MS);
+          // A ← got through to an empty prompt after all and Claude swapped the session for its
+          // agents view. It was meant to leave, so leave, and attach afresh next time.
+          if (s.harness === "claude" && openedAgentsView(c.tail, text.length)) {
+            logAgentsView(s.key, c.keys);
+            if (view() === c) back();
+            drop(c);
+            return void proc.kill();
+          }
+          c.keys.output();
+          if (!c.ready) readyOnOutput(c, () => markReady(c));
+          if (c.typed) {
+            clearTimeout(c.typedTimer);
+            c.typedTimer = setTimeout(() => {
+              const typed = c.typed;
+              c.typed = undefined;
+              const paste = c.modes.on("2004");
+              if (typed && c.exited === undefined) c.send(new TextEncoder().encode(paste ? `\x1b[200~${typed}\x1b[201~` : typed));
+            }, TYPED_QUIET_MS);
           }
         },
       },
@@ -421,7 +418,7 @@ function App(props: { store: DashStore; single?: Single }) {
       const real = cl && all.find((s) => matches(cl, c.session, s));
       if (!real) continue;
       claimed.set(c.session.key, real.key);
-      if (props.single?.kind === "new") addTags(real.key, props.single.tags);
+      if (props.single?.kind === "new") addTags(real.key, props.single);
       clients.delete(c.session.key);
       c.session = real;
       c.claim = undefined;
@@ -521,11 +518,12 @@ function App(props: { store: DashStore; single?: Single }) {
     try {
       l = await props.store.launch(p.machine, p.harness, dir, single.prompt);
     } catch (e) {
-      return void quit(1, e instanceof Error ? e.message : String(e));
+      return void quit(1, message(e));
     }
     // A harness that names the new session up front gets its tags now, not when it is listed.
-    if ("claim" in l && "id" in l.claim) addTags(sessionKey(p.machine, p.harness, l.claim.id), single.tags);
+    if ("claim" in l && "id" in l.claim) addTags(sessionKey(p.machine, p.harness, l.claim.id), single);
     const c = spawn(placeholder(p, l, single.prompt));
+    if (!single.prompt) c.typed = single.typed;
     if ("trust" in l) awaitTrust(c, p, dir, known, single.prompt);
     else c.claim = { claim: l.claim, known };
     show(c);

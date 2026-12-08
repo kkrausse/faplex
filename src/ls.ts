@@ -8,7 +8,8 @@ import type { Command } from "./cli.ts";
 import { QUIET } from "./errors.ts";
 import { age } from "./format.ts";
 import type { DashStore } from "./store.ts";
-import { KEEP_TAG, loadTags } from "./tags.ts";
+import { loadMarks } from "./tags.ts";
+import { listRows } from "./rows.ts";
 
 const WAIT_MS = 20_000;
 const HOME = homedir();
@@ -20,10 +21,8 @@ export async function listOnce(store: DashStore, cmd: Extract<Command, { kind: "
     if (!s.loaded) process.stderr.write(`faplex: ${s.harness} on ${s.machine} did not report in\n`);
     else if (s.problem && !QUIET.has(s.problem.kind)) process.stderr.write(`faplex: ${s.harness} on ${s.machine}: ${s.problem.message}\n`);
   }
-  const tags = loadTags();
-  const rows = store
-    .rows()
-    .map((s) => ({ ...s, archived: store.archivedOf(s, Date.now(), !!tags[s.key]?.includes(KEEP_TAG)), tags: tags[s.key] ?? [] }))
+  const marks = loadMarks();
+  const rows = listRows(store, marks, Date.now(), true)
     .filter((s) => cmd.all || !s.archived)
     .sort((a, b) => b.updatedAt - a.updatedAt);
   if (cmd.json) {

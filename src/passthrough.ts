@@ -1,4 +1,6 @@
 import { OptimizedBuffer, resolveRenderLib } from "@opentui/core";
+import { appendFileSync } from "node:fs";
+import { STATE_DIR } from "./paths.ts";
 
 // An open session owns the real terminal: its output is written straight through, so nothing the
 // harness emits (OSC 8 links, OSC 52, images) is lost to an emulator in between. What the
@@ -9,11 +11,34 @@ import { OptimizedBuffer, resolveRenderLib } from "@opentui/core";
 export const CLEAR = "\x1b[H\x1b[2J\x1b[3J";
 
 const isCtrlRightBracket = /\x1d|\x1b\[93;5u|\x1b\[27;5;93~/;
-// Unmodified ←: legacy, application cursor keys, and the kitty form (press or repeat).
-const isPlainLeft = /^(?:\x1b\[D|\x1bOD|\x1b\[1;1(?::[12])?D)$/;
+// ←: legacy, application cursor keys, and the kitty form (press or repeat) with its modifier field.
+const LEFT = /^(?:\x1b\[D|\x1bOD|\x1b\[1;(\d+)(?::[12])?D)$/;
+// Caps lock and num lock count as modifiers in the kitty form; they don't make it another key.
+const LOCKS = 64 | 128;
+// What the terminal sends unasked once the harness turns it on: mouse and focus reports.
+const REPORT = /^\x1b\[(?:<[\d;]+[Mm]|[IO])$/;
+// One read can carry several of these back to back (a ← right behind a mouse report). A paste is
+// kept whole: what is in it is text, not keys.
+const PIECE = /\x1b\[200~[\s\S]*?\x1b\[201~|\x1b\[<[\d;]+[Mm]|\x1b\[[IO]|\x1b\[D|\x1bOD|\x1b\[1;\d+(?::\d)?D/g;
 
 export const isBackInput = (input: string) => isCtrlRightBracket.test(input);
-export const isLeftInput = (input: string) => isPlainLeft.test(input);
+export const isLeftInput = (input: string) => {
+  const m = LEFT.exec(input);
+  return m !== null && ((Number(m[1] ?? 1) - 1) & ~LOCKS) === 0;
+};
+
+/** A read split so every ←, mouse report, focus report and paste stands alone. */
+export const pieces = (input: string) => {
+  const out: string[] = [];
+  let at = 0;
+  for (const m of input.matchAll(PIECE)) {
+    if (m.index > at) out.push(input.slice(at, m.index));
+    out.push(m[0]);
+    at = m.index + m[0].length;
+  }
+  if (at < input.length) out.push(input.slice(at));
+  return out;
+};
 
 // ← leaves the session when the cursor sits right after an input prompt's glyph with nothing typed
 // before it. The glyph is required: the start of a later line of a multi-line prompt is blank up to
@@ -26,11 +51,24 @@ const RULE = /^\s*─/;
 // OpenCode's input box has its bar on every line, so there a later line looks like the first one:
 // the same bar with text after it on the row above gives it away.
 const BAR = /^(\s*[┃│])\s*$/;
+// Claude's own word that ← leaves: its footer shows "← 3 agents" only while its input box is empty.
+const AGENTS_HINT = /← \d+ agents?\s*$/;
+// The tab title Claude sets when it swaps the session for its agents view.
+const AGENTS_TITLE = "\x1b]0;claude agents\x07";
+
+/** Whether Claude just put its agents view up, given its output's tail and the size of the last chunk. */
+export const openedAgentsView = (tail: string, fresh: number) => tail.slice(-(fresh + AGENTS_TITLE.length)).includes(AGENTS_TITLE);
+
+/** Notes a ← that got through to Claude's agents view, with why the last one was passed on. */
+export const logAgentsView = (key: string, keys: Keys) =>
+  appendFileSync(`${STATE_DIR}/left.log`, `${new Date().toISOString()} ${key} agents view; last ← passed: ${keys.passed() ?? "none"}\n`);
 
 export interface Shadow {
   write(data: Uint8Array): void;
   resize(cols: number, rows: number): void;
   atPromptStart(): boolean;
+  /** The text left of the cursor and the line above it, for saying why a ← was passed on. */
+  atCursor(): { before: string; above: string } | undefined;
   /** The first line of Claude's input box, undefined until the box is drawn. */
   claudeInput(): string | undefined;
   /** Every line on screen. */
@@ -79,7 +117,10 @@ export function createShadow(cols: number, rows: number): Shadow {
       lib.embeddedTerminalResize(handle, cols, rows);
       lib.embeddedTerminalDrainResponses(handle);
     },
+    atCursor: cursorLine,
     atPromptStart() {
+      const f = frame();
+      if (f?.lines.slice(-3).some((l) => AGENTS_HINT.test(l))) return true;
       const at = cursorLine();
       if (!at) return false;
       const bar = at.before.match(BAR)?.[1];
@@ -100,6 +141,108 @@ export function createShadow(cols: number, rows: number): Shadow {
       lib.destroyEmbeddedTerminal(handle);
       handle = null;
     },
+  };
+}
+
+export interface Keys {
+  /** Keys read from the terminal. */
+  input(data: Uint8Array): void;
+  /** Call once the harness's output has reached the shadow. */
+  output(): void;
+  /** The harness takes keys now: what was typed while it attached goes in. */
+  flush(): void;
+  clear(): void;
+  /** The last ← that was passed to the harness, and what the screen showed then. */
+  passed(): string | undefined;
+}
+
+// How long a ← waits for the screen when it may be behind: after a key that can empty the prompt
+// (Enter, backspace, ctrl+u), and while a frame is still arriving (they come in 1 KB reads, and
+// the cursor is somewhere in the transcript until the last one).
+const SETTLE_MS = 200;
+const FRAME_MS = 25;
+
+/**
+ * An open session's keys. All go to the harness except the ones that leave: ctrl+] anywhere, and
+ * ← when the prompt is empty. Deciding that from a screen that hasn't caught up passes the ← on,
+ * and Claude answers a ← at an empty prompt with its agents view, so a ← that may be early waits.
+ */
+export function createKeys(o: {
+  shadow: Shadow;
+  phase: () => "attaching" | "ready" | "exited";
+  send: (data: Uint8Array) => void;
+  leave: () => void;
+}): Keys {
+  // Typed while attaching.
+  let held: Uint8Array[] = [];
+  // A ← waiting for the screen, and what was typed behind it.
+  let waiting: string[] = [];
+  let timer: Timer | undefined;
+  let outputAt = 0;
+  let emptiedAt = 0;
+  let passed: string | undefined;
+  const bytes = (piece: string) => Buffer.from(piece, "latin1");
+  const stop = () => {
+    clearTimeout(timer);
+    timer = undefined;
+    waiting = [];
+  };
+  const pass = (left: string) => {
+    passed = JSON.stringify({ at: new Date().toISOString(), key: left, ...o.shadow.atCursor(), foot: o.shadow.lines().slice(-3).map((l) => l.trimEnd()) });
+    o.send(bytes(left));
+  };
+  const settle = () => {
+    const [left, ...rest] = waiting;
+    stop();
+    if (left === undefined) return;
+    if (o.phase() !== "ready" || o.shadow.atPromptStart()) return o.leave();
+    pass(left);
+    for (const piece of rest) o.send(bytes(piece));
+  };
+  return {
+    input(data) {
+      const text = Buffer.from(data).toString("latin1");
+      if (isBackInput(text)) return o.leave();
+      for (const piece of pieces(text)) {
+        const phase = o.phase();
+        const left = isLeftInput(piece);
+        if (phase === "exited") {
+          if (left) return o.leave();
+        } else if (phase === "attaching") {
+          // Still attaching with nothing typed: ← can only mean leave.
+          if (left && held.length === 0) return o.leave();
+          if (!REPORT.test(piece)) held.push(bytes(piece));
+        } else if (waiting.length) waiting.push(piece);
+        else if (!left) {
+          if (/^[\x00-\x1f\x7f]/.test(piece) && !REPORT.test(piece)) emptiedAt = Date.now();
+          o.send(bytes(piece));
+        } else if (o.shadow.atPromptStart()) return o.leave();
+        else {
+          const wait = Math.max(emptiedAt + SETTLE_MS, outputAt + FRAME_MS) - Date.now();
+          if (wait <= 0) pass(piece);
+          else {
+            waiting = [piece];
+            timer = setTimeout(settle, wait);
+          }
+        }
+      }
+    },
+    output() {
+      outputAt = Date.now();
+      if (waiting.length && o.shadow.atPromptStart()) {
+        stop();
+        o.leave();
+      }
+    },
+    flush() {
+      for (const d of held) o.send(d);
+      held = [];
+    },
+    clear() {
+      held = [];
+      stop();
+    },
+    passed: () => passed,
   };
 }
 
@@ -204,4 +347,32 @@ export function createTitles(base: string): Titles {
     },
     current: () => Buffer.from(set(last), "latin1").toString("utf8"),
   };
+}
+
+// A newly attached CLI takes keys once it turns on bracketed paste. OpenCode and Codex do that first
+// thing. Claude turns it on before its input box is drawn, and ← there opens Claude's own agents
+// view, so Claude also has to have drawn the box. Nothing is typed to find out: Claude takes keys
+// as soon as the box shows. It is ready once its output has been quiet for BOX_QUIET_MS after that
+// (BOX_CAP_MS at most), or for MENU_QUIET_MS when it shows a menu instead of its box. READY_CAP_MS
+// (from the first output) covers a CLI that never turns on bracketed paste.
+const READY_CAP_MS = 3000;
+const MENU_QUIET_MS = 300;
+const BOX_QUIET_MS = 80;
+// A working Claude never goes quiet.
+const BOX_CAP_MS = 400;
+/** Shown while a client's output is held back. */
+export const ATTACHING = "\x1b[2mattaching…\x1b[0m\r";
+
+/** Called on each output of a client that is not ready: marks it ready, or arms the timer that will. `buffered` is set for Claude only. */
+export function readyOnOutput(c: { shadow: Shadow; modes: Modes; buffered?: unknown; boxAt?: number; cap?: Timer }, markReady: () => void) {
+  const paste = c.modes.on("2004");
+  if (paste && !c.buffered) return markReady();
+  if (!paste) return void (c.cap ??= setTimeout(markReady, READY_CAP_MS));
+  // Claude clears and redraws a few times as it starts: wait for that to go quiet, so
+  // the screen is painted once. Without a box (a menu, a question) wait longer.
+  const box = c.shadow.claudeInput() !== undefined;
+  if (box) c.boxAt ??= Date.now();
+  clearTimeout(c.cap);
+  if (c.boxAt !== undefined && Date.now() - c.boxAt >= BOX_CAP_MS) markReady();
+  else c.cap = setTimeout(markReady, box ? BOX_QUIET_MS : MENU_QUIET_MS);
 }

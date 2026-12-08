@@ -6,33 +6,21 @@
 // keeps the order it had when the list opened.
 import { TextAttributes, type MouseEvent, type ScrollBoxRenderable } from "@opentui/core";
 import { useKeyboard, useTerminalDimensions } from "@opentui/solid";
-import { Index, Match, Show, Switch, batch, createEffect, createMemo, createSignal, on } from "solid-js";
-import type { Background, Session, Status } from "./session.ts";
-import { DAEMON_START, isUnprompted } from "./session.ts";
-import { QUIET } from "./errors.ts";
-import { sourceKey, type DashStore } from "./store.ts";
-import { colors, harnessShort, providerColor, spinner } from "./theme.ts";
+import { Index, Match, Show, Switch, batch, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
+import type { Background, Session } from "./session.ts";
+import { DAEMON_START } from "./session.ts";
+import { QUIET, message } from "./errors.ts";
+import type { DashStore } from "./store.ts";
+import { colors, harnessSymbol, providerColor, spinner } from "./theme.ts";
 import { age, fit, relTime, shortPath } from "./format.ts";
 import { contextCell, subagentCell } from "./metrics.ts";
+import { loadMarks } from "./tags.ts";
+import { rowOf, SECTIONS, sectionSorts, stampEntered, type Section } from "./rows.ts";
 
-type Section = "needs" | "finished" | "working" | "archived";
-const SECTIONS: { id: Section; label: string }[] = [
-  { id: "working", label: "Working" },
-  { id: "needs", label: "Needs input" },
-  { id: "finished", label: "Finished" },
-  { id: "archived", label: "Archived" },
-];
-
-// The section each session is in and when it got there: now if we watched it move, else its
-// updatedAt when first seen. Outlives list remounts.
-const entered = new Map<string, { section: Section; at: number }>();
 const HEADER_H = 2;
 const TITLE_MAX = 40;
 const AGE_W = 3;
 const GAP = " ";
-
-const sectionOf = (s: Session, archived: boolean): Section =>
-  archived ? "archived" : s.status === "needs" ? "needs" : s.status === "working" ? "working" : "finished";
 
 /** The footer's account of the row's `⑂` / `$`. */
 const runningText = (b: Background) =>
@@ -70,6 +58,11 @@ export function SessionList(props: {
   const enterFrom = props.swallowEnter ? Date.now() + 1000 : 0;
   const [selected, setSelected] = createSignal(props.initialSelected ?? "");
   const [filter, setFilter] = createSignal("");
+  // Labels and tags are written by other processes (`faplex new --label`), so the file is re-read on a timer.
+  // Compared by content: every row reads it, and an unchanged file must not rebuild the list.
+  const [marks, setMarks] = createSignal(loadMarks(), { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) });
+  const tagTimer = setInterval(() => setMarks(loadMarks()), 3000);
+  onCleanup(() => clearInterval(tagTimer));
   const [filtering, setFiltering] = createSignal(false);
   // ← on a row opens its actions under it; ⏎ runs one, ←, → or esc closes them.
   const [menu, setMenu] = createSignal<{ key: string; i: number }>();
@@ -86,12 +79,12 @@ export function SessionList(props: {
   const now = Date.now();
   const [timedOut, setTimedOut] = createSignal(false);
   setTimeout(() => setTimedOut(true), 5000);
-  // A machine's archive marks come with its Claude loop record, usually after its OpenCode and
-  // Codex rows. Until they are here its rows stay off the list, or every archived session would
-  // show up in Finished for a moment.
-  const marked = (machine: string) => timedOut() || state.marks[machine] !== undefined;
-  const all = createMemo(() => [...props.extra(), ...props.store.rows()].filter((s) => !props.hidden().has(s.key) && !isUnprompted(s) && marked(s.machine)));
-  const archivedOf = (s: Session) => props.store.archivedOf(s, now);
+  // What every row shows (rows.ts). `now` is fixed, so a row doesn't age out while the list is open.
+  const rowFor = (s: Session) => rowOf(props.store, s, marks()[s.key], now, timedOut());
+  const badge = (s: Session) => rowFor(s).badge;
+  const title = (s: Session) => rowFor(s).displayTitle;
+  const all = createMemo(() => [...props.extra(), ...props.store.rows()].filter((s) => !props.hidden().has(s.key) && !rowFor(s).hidden));
+  const archivedOf = (s: Session) => !!rowFor(s).archivedBy;
   // Archived is collapsed unless the user moved into it: ↓ past the last row above it opens it, and
   // moving back up closes it. A selected row that moves there by itself (it aged out, or its host's
   // archive marks came in late) doesn't take the selection along.
@@ -104,9 +97,7 @@ export function SessionList(props: {
       setShowArchived(archivedOf(s));
     });
   };
-  const stopping = (s: Session) => !!state.archiving[s.key] && state.archiving[s.key]!.failed === undefined;
-  /** The stop error of an archived session that is still running. */
-  const stopFailed = (s: Session) => (s.stoppable ? state.archiving[s.key]?.failed : undefined);
+  const { stopping, stopFailed } = props.store;
   // Ready once every source answered, or after a few seconds so one slow host can't hold the order.
   const ready = () => timedOut() || Object.values(state.sources).every((s) => s.loaded);
 
@@ -120,32 +111,19 @@ export function SessionList(props: {
   const order = (a: Session, b: Session) =>
     frozen.size ? (frozen.get(a.key) ?? -1) - (frozen.get(b.key) ?? -1) || liveOrder(a, b) : liveOrder(a, b);
   /** Records section changes; called from the view so a row is placed the moment it moves. */
-  const stamp = () => {
-    const seen = new Set<string>();
-    for (const s of all()) {
-      seen.add(s.key);
-      const section = sectionOf(s, archivedOf(s));
-      const was = entered.get(s.key);
-      if (was?.section !== section) entered.set(s.key, { section, at: was ? Date.now() : s.updatedAt });
-    }
-    // A host that hasn't answered yet still has its rows coming.
-    if (ready()) for (const k of entered.keys()) if (!seen.has(k)) entered.delete(k);
-  };
-  const since = (s: Session) => entered.get(s.key)?.at ?? s.updatedAt;
-  const oldestFirst = (a: Session, b: Session) => since(a) - since(b) || a.key.localeCompare(b.key);
-  const newestFirst = (a: Session, b: Session) => oldestFirst(b, a);
-  // A failed turn is the one finished row that wants a look, so those head the stack.
-  const failedFirst = (a: Session, b: Session) => Number(b.status === "failed") - Number(a.status === "failed") || newestFirst(a, b);
-  const sorts: Record<Section, (a: Session, b: Session) => number> = { working: oldestFirst, needs: newestFirst, finished: failedFirst, archived: order };
+  // A host that hasn't answered yet still has its rows coming.
+  const stamp = () => stampEntered(all().map((s) => ({ s, section: rowFor(s).section })), ready());
+  // Archived keeps the order it had when the list opened.
+  const sorts: Record<Section, (a: Session, b: Session) => number> = { ...sectionSorts, archived: order };
 
   const view = createMemo(() => {
     stamp();
     const q = filter().toLowerCase();
     const matched = all().filter(
-      (s) => !q || s.title.toLowerCase().includes(q) || s.cwd.toLowerCase().includes(q) || label(s).toLowerCase().includes(q),
+      (s) => !q || s.title.toLowerCase().includes(q) || s.cwd.toLowerCase().includes(q) || label(s).toLowerCase().includes(q) || badge(s).toLowerCase().includes(q),
     );
     const by = new Map<Section, Session[]>(SECTIONS.map((x) => [x.id, []]));
-    for (const s of matched) by.get(sectionOf(s, archivedOf(s)))!.push(s);
+    for (const s of matched) by.get(rowFor(s).section)!.push(s);
     const items: Item[] = [];
     const list: Session[] = [];
     for (const { id } of SECTIONS) {
@@ -224,7 +202,6 @@ export function SessionList(props: {
     return (its[i + 1]?.section === sec ? its[i + 1] : its[i - 1]?.section === sec ? its[i - 1] : undefined)?.row.key;
   };
 
-  const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
   // The row moves to Archived at once; the stop (so an archived session can't wake up again: a
   // Claude /loop or wakeup) and the mark follow in the background. A failed stop leaves it
@@ -256,7 +233,7 @@ export function SessionList(props: {
     // Stay in Archived while there are more rows in it.
     const next = neighbor(s);
     try {
-      await props.store.mark(s, false);
+      await props.store.restore(s);
       if (next && selected() === s.key) select(view().list.find((o) => o.key === next));
       setFlash(`restored ${s.title}`);
     } catch (e) {
@@ -342,12 +319,12 @@ export function SessionList(props: {
       quiet: [...quiet].map(([msg, who]) => `${who.join(", ")} ${msg}`).join(" · "),
     };
   });
-  // A source with a failure keeps its last known rows; they are drawn dim, since nothing says they still hold.
-  const stale = (s: Session) => !!state.sources[sourceKey(s.machine, s.harness)]?.problem;
   const empty = () => ready() && !all().length;
-  // Rows carry the short label (`short` host name, cut harness name); the footer has the full one.
+  // Rows carry the short label (`short` host name, harness symbol); the footer has the full one.
+  // A machine whose `short` is "" shows no name, so its rows start at the symbol.
   const host = (s: Session) => props.store.hostShort(s.machine);
-  const labelWidth = createMemo(() => Math.max(0, ...view().list.map((s) => host(s).length + 1 + harnessShort(s.harness).length)) + 1);
+  const tool = (s: Session) => (host(s) ? "·" : "") + harnessSymbol(s.harness);
+  const labelWidth = createMemo(() => Math.max(0, ...view().list.map((s) => Bun.stringWidth(host(s) + tool(s)))) + 1);
   const stateCell = (s: Session) => (props.live().has(s.key) ? "●" : s.open ? "" : "view");
   const dims = useTerminalDimensions();
   // Column widths fit the rows on screen. A column no row has anything for takes no space;
@@ -365,7 +342,9 @@ export function SessionList(props: {
     };
     // On a narrow terminal the title gives way (cut with an ellipsis) so the right columns stay on screen.
     const taken = 2 + labelWidth() + [right.subagents, right.context, right.state, AGE_W].reduce((n, w) => n + (w ? w + GAP.length : 0), 0);
-    return { title: width("session", (s) => s.title, Math.max(8, Math.min(TITLE_MAX, dims().width - taken))), ...right };
+    // A badge sits inside the title column and widens it, so tagged titles are not cut shorter.
+    const badgeW = Math.max(0, ...list.map((s) => Bun.stringWidth(badge(s)) + (badge(s) ? 1 : 0)));
+    return { title: width("session", (s) => badge(s) + (badge(s) ? GAP : "") + title(s), Math.max(8, Math.min(TITLE_MAX + badgeW, dims().width - taken))), ...right };
   });
   /** A fixed-width cell with its leading gap, or nothing when the column is empty. */
   const cell = (text: string, width: number, right = false) => (width ? GAP + fit(text, width, right) : "");
@@ -424,32 +403,30 @@ export function SessionList(props: {
               return "row" in i ? (last = i.row) : (last ?? ({ key: "", status: "idle" } as Session));
             };
             const active = () => current()?.key === s().key;
-            const st = (): Status => s().status;
+            const r = createMemo(() => rowFor(s()));
             // Red while its stop is running, and for as long as a failed stop leaves it running.
-            const ending = () => stopping(s()) || stopFailed(s()) !== undefined;
+            const ending = () => stopping(s()) || r().stopFailed !== undefined;
             // Dim: archived, or last known from a source that is failing now.
-            const archived = () => archivedOf(s()) || stale(s());
-            const color = () =>
-              ending() ? colors.error : archived() ? colors.dim : st() === "needs" ? colors.permission : st() === "failed" ? colors.error : st() === "working" ? colors.selected : colors.muted;
-            const gutter = () =>
-              stopping(s()) ? spinner() : stopFailed(s()) !== undefined ? "×" : st() === "working" ? (stale(s()) ? "⠿" : spinner()) : st() === "needs" ? "!" : st() === "failed" ? "×" : st() === "interrupted" ? "-" : active() ? "❯" : " ";
-            // Next to the gutter: what else is running, whichever section the row is in.
-            const also = () => (s().background?.kind === "agent" ? "⑂" : s().background?.kind === "shell" ? "$" : " ");
-            const statusText = () =>
-              stopping(s()) ? (s().stoppable ? "stopping…" : "archiving…") : stopFailed(s()) !== undefined ? `still running · stop failed: ${stopFailed(s())}` : st() === "failed" || st() === "interrupted" ? st() : "";
+            const archived = () => !!r().archivedBy || r().stale;
+            const color = () => r().color;
+            const gutter = () => (r().spins ? spinner() : r().gutter || (active() ? "❯" : " "));
             const row = () => (
               <box height={1} flexShrink={0} flexDirection="row" backgroundColor={active() ? colors.surfaceRaised : colors.bg} onMouseDown={() => select(s())}>
                 <box width={2} flexShrink={0} flexDirection="row">
-                  <text fg={active() && !ending() && !archived() && !"needs working failed".includes(st()) ? colors.selected : color()}>{gutter()}</text>
-                  <text fg={color()}>{also()}</text>
+                  <text fg={active() && !ending() && !archived() && !"needs working failed".includes(s().status) ? colors.selected : color()}>{gutter()}</text>
+                  <text fg={color()}>{r().also || " "}</text>
                 </box>
                 <box flexDirection="row" flexGrow={1} flexBasis={0} minWidth={0} overflow="hidden">
                   <text wrapMode="none" flexShrink={0} fg={archived() ? colors.dim : props.store.hostColor(s().machine)}>{host(s())}</text>
-                  <text wrapMode="none" flexShrink={0} fg={archived() ? colors.dim : providerColor(s().harness)}>{`·${harnessShort(s().harness)}`.padEnd(labelWidth() - host(s()).length)}</text>
+                  <text wrapMode="none" flexShrink={0} fg={archived() ? colors.dim : providerColor(s().harness)}>{fit(tool(s()), labelWidth() - Bun.stringWidth(host(s())))}</text>
+                  <Show when={badge(s())}>
+                    <text wrapMode="none" flexShrink={0} fg={archived() ? colors.dim : colors.tagText} bg={archived() ? colors.surfaceRaised : colors.tagBg}>{badge(s())}</text>
+                    <text wrapMode="none" flexShrink={0}>{GAP}</text>
+                  </Show>
                   <text wrapMode="none" flexShrink={0} fg={archived() ? colors.dim : active() ? colors.selected : s().open ? colors.text : colors.muted} attributes={active() ? TextAttributes.BOLD : undefined}>
-                    {fit(s().title, cols().title)}
+                    {fit(title(s()), Math.max(0, cols().title - Bun.stringWidth(badge(s())) - (badge(s()) ? 1 : 0)))}
                   </text>
-                  <text wrapMode="none" flexShrink={1} fg={color()}>{GAP + (ending() ? statusText() : s().detail || statusText()).split("\n")[0]}</text>
+                  <text wrapMode="none" flexShrink={1} fg={color()}>{GAP + r().note}</text>
                 </box>
                 {/* An empty text still takes a column, so an absent column renders nothing at all. */}
                 <Show when={cols().subagents}>

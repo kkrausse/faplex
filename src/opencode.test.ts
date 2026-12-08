@@ -4,15 +4,15 @@ import { tmpdir } from "node:os";
 import { Effect } from "effect";
 import { launchOpencode, launchOpencodeMini, MINI_METADATA, opencodeCommand, opencodeHarness } from "./opencode.ts";
 import { HARNESSES } from "./session.ts";
-import { harnessShort } from "./theme.ts";
+import { harnessSymbol } from "./theme.ts";
 import { fail } from "./errors.ts";
 import type { sh } from "./machines.ts";
 
 describe("OpenCode interfaces", () => {
   test("Mini is a separate picker choice with distinct row labels", () => {
     expect(HARNESSES).toContain("opencode-mini");
-    expect(harnessShort("opencode")).toBe("oc");
-    expect(harnessShort("opencode-mini")).toBe("ocm");
+    expect(harnessSymbol("opencode")).toBe("◆");
+    expect(harnessSymbol("opencode-mini")).toBe("◇");
   });
 
   test("only explicitly tagged sessions resume in Mini", () => {

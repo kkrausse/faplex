@@ -3,7 +3,7 @@
 // stream says when sessions, permissions or forms change; each relevant event re-reads the list.
 // Pending permissions and forms mean the agent needs input.
 import { Effect, Schema, Stream } from "effect";
-import { decodeJson, decodeValue, fail, firstLine, type SourceError } from "./errors.ts";
+import { decodeJson, decodeValue, fail, firstLine, type SourceError, message } from "./errors.ts";
 import { forward, q, sh, type Machine } from "./machines.ts";
 import { sessionKey, type Claim, type ContextUsage, type Session, type Status } from "./session.ts";
 import { latestContext, subagentSummary } from "./metrics.ts";
@@ -79,7 +79,7 @@ const get = (api: Api, path: string) =>
       if (!r.ok) throw new Error(`${r.status}`);
       return (await r.json()) as unknown;
     },
-    catch: (e) => fail("failed", `opencode ${path.split("?")[0]}: ${e instanceof Error ? e.message : String(e)}`),
+    catch: (e) => fail("failed", `opencode ${path.split("?")[0]}: ${message(e)}`),
   });
 
 type PromptCache = Map<string, { updatedAt: number; prompted: boolean }>;
@@ -195,7 +195,7 @@ const events = (api: Api): Stream.Stream<string, SourceError> =>
     Effect.gen(function* () {
       const r = yield* Effect.tryPromise({
         try: (signal) => fetch(api.base + "/api/event", { headers: { authorization: api.auth, accept: "text/event-stream" }, signal }),
-        catch: (e) => fail("failed", `opencode /api/event: ${e instanceof Error ? e.message : String(e)}`),
+        catch: (e) => fail("failed", `opencode /api/event: ${message(e)}`),
       });
       if (!r.ok || !r.body) return yield* fail("failed", `opencode /api/event: ${r.status}`);
       const body = r.body;
@@ -218,7 +218,7 @@ const stopSession = (api: Api, id: string) =>
       const r = await fetch(`${api.base}/api/session/${id}/interrupt`, { method: "POST", headers: { authorization: api.auth }, signal });
       if (!r.ok) throw new Error(`${r.status}`);
     },
-    catch: (e) => fail("failed", `opencode interrupt: ${e instanceof Error ? e.message : String(e)}`),
+    catch: (e) => fail("failed", `opencode interrupt: ${message(e)}`),
   });
 
 /**

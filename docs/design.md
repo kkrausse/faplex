@@ -215,7 +215,7 @@ section: Working has its newest at the bottom, so one you just answered lands ne
 input; Needs input and Finished are stacks, newest on top.
 In an open session the mouse belongs to the harness and your terminal, as if the CLI were run
 directly. A session is archived when its
-harness archived it, you archived it here, or it is finished and untouched for 24
+harness archived it, you archived it here, or it is finished and untouched for 504
 hours (`archiveAfterHours`). Archiving here is not final: opening the session, or anything happening in it
 afterwards (new input, a turn starting), brings it back. Rows are labelled `machine·harness`. One line above the list holds what needs acting on: sources
 with real problems (red; an unreachable machine once, not once per harness) and daemons that
@@ -277,7 +277,7 @@ the stream's scope); stopping while a source is disconnected fails.
 ## Archive
 
 Archived = harness archive, OR a dashboard mark with nothing happening since, OR (not
-needs/working and `updatedAt` older than `archiveAfterHours`, default 24) unless explicitly restored. Marks live on
+needs/working and `updatedAt` older than `archiveAfterHours`, default 504) unless explicitly restored. Marks live on
 each host in `~/.config/faplex/archive.json` as `{ "harness:id": <ms> | true | false }`:
 a number is when it was archived, read from that host's clock (`date +%s`) because the
 sessions' `updatedAt` comes from the same clock; it holds while `updatedAt <= mark + 30 s`

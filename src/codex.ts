@@ -3,7 +3,7 @@
 // trigger a re-list.
 import { Cause, Effect, Queue, Schema, Stream } from "effect";
 import { CodexRpc } from "./codex-rpc.ts";
-import { decodeValue, fail, type SourceError } from "./errors.ts";
+import { decodeValue, fail, type SourceError, message } from "./errors.ts";
 import { forward, sh, type Machine } from "./machines.ts";
 import { sessionKey, type ContextUsage, type Session, type Status } from "./session.ts";
 import { subagentSummary } from "./metrics.ts";
@@ -23,7 +23,11 @@ const Thread = Schema.Struct({
   cwd: Schema.String,
   updatedAt: Schema.Number,
   status: Schema.Struct({ type: Schema.String, activeFlags: Schema.optionalKey(Schema.Array(Schema.String)) }),
+  source: Schema.optionalKey(Schema.Unknown),
 });
+// Codex's approval reviewer runs as its own parentless thread, `source: {subAgent: {other: "guardian"}}`.
+// The `subAgentOther` source filter doesn't exclude it (checked on 0.169), so it is dropped here.
+const isGuardian = (t: { source?: unknown }) => (t.source as { subAgent?: { other?: unknown } } | null)?.subAgent?.other === "guardian";
 const decodeList = decodeValue(Schema.Struct({ data: Schema.Array(Thread), nextCursor: Schema.optionalKey(Schema.NullOr(Schema.String)) }), "codex thread/list");
 const SOURCE_KINDS = ["cli", "vscode", "exec", "appServer", "subAgent", "subAgentReview", "subAgentCompact", "subAgentThreadSpawn", "subAgentOther", "unknown"];
 
@@ -43,7 +47,7 @@ export function codexContext(value: unknown, now = Date.now()) {
 const RELEVANT = new Set(["thread/started", "thread/status/changed", "thread/archived", "thread/unarchived", "thread/deleted", "thread/closed", "thread/name/updated"]);
 
 const request = (c: CodexRpc, method: string, params: unknown) =>
-  Effect.tryPromise({ try: () => c.request(method, params), catch: (e) => fail("failed", `codex ${method}: ${e instanceof Error ? e.message : String(e)}`) });
+  Effect.tryPromise({ try: () => c.request(method, params), catch: (e) => fail("failed", `codex ${method}: ${message(e)}`) });
 
 const list = (m: Machine, c: CodexRpc, contexts: Map<string, ContextUsage>) =>
   Effect.gen(function* () {
@@ -58,7 +62,7 @@ const list = (m: Machine, c: CodexRpc, contexts: Map<string, ContextUsage>) =>
     for (const id of contexts.keys()) if (!ids.has(id)) contexts.delete(id);
     const nodes = threads.map((t) => ({ id: t.id, parentId: t.parentThreadId, active: t.status.type === "active" }));
     return threads
-      .filter((t) => !t.parentThreadId)
+      .filter((t) => !t.parentThreadId && !isGuardian(t))
       .map((t): Session => {
         const flags = t.status.type === "active" ? (t.status.activeFlags ?? []) : [];
         const status: Status =
@@ -116,7 +120,7 @@ export const codexSessions = (m: Machine, setStop: (stop: ((id: string) => Effec
             await c.connect(path);
             return c;
           },
-          catch: (e) => fail("failed", `codex connect: ${e instanceof Error ? e.message : String(e)}`),
+          catch: (e) => fail("failed", `codex connect: ${message(e)}`),
         }),
         (c) => Effect.sync(() => c.close()),
       );

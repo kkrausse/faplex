@@ -6,7 +6,8 @@ import { mkdirSync, rmSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { Effect, Semaphore, Stream } from "effect";
 import type { Machine } from "./config.ts";
-import { fail, firstLine, type SourceError } from "./errors.ts";
+import { fail, firstLine, type SourceError, message } from "./errors.ts";
+import { STATE_DIR } from "./paths.ts";
 
 export type { Machine };
 
@@ -16,7 +17,7 @@ const DEFAULT_PATH = ["~/.local/bin", "~/.bun/bin", "~/.opencode/bin"];
 // Control sockets live outside the config dir: they are transient and sun_path is ~104 bytes on
 // macOS (ssh adds a ~17 char temp suffix to the 40 char %C hash while binding).
 const SSH_DIR = (() => {
-  const preferred = `${homedir()}/.local/state/faplex/ssh`;
+  const preferred = `${STATE_DIR}/ssh`;
   const dir = preferred.length + 58 <= 103 ? preferred : `/tmp/faplex-${userInfo().uid}`;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   return dir;
@@ -64,7 +65,7 @@ function spawnCollect(argv: string[], ...extra: string[]): Effect.Effect<Output,
       const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
       return { code, stdout, stderr };
     },
-    catch: (e) => fail("failed", `${argv[0]}: ${e instanceof Error ? e.message : String(e)}`),
+    catch: (e) => fail("failed", `${argv[0]}: ${message(e)}`),
   });
 }
 
@@ -84,7 +85,7 @@ export const exec = (m: Machine, cmd: readonly string[], opts: { cwd?: string; s
         const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
         return { code, stdout, stderr } as Output;
       },
-      catch: (e) => fail(m.ssh ? "unreachable" : "failed", `${cmd[0]}: ${e instanceof Error ? e.message : String(e)}`),
+      catch: (e) => fail(m.ssh ? "unreachable" : "failed", `${cmd[0]}: ${message(e)}`),
     }).pipe(Effect.timeoutOrElse({ duration: opts.timeout ?? 20_000, orElse: () => Effect.fail(fail("unreachable", `${m.id}: ${cmd[0]} timed out`)) }));
     if (m.ssh && out.code === 255) return yield* fail("unreachable", `${m.ssh}: ${firstLine(out.stderr) || "ssh failed"}`);
     return out;

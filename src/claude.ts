@@ -187,6 +187,8 @@ const JobState = Schema.Struct({
   needs: Schema.optionalKey(Schema.NullOr(Schema.String)),
   // The top level's own turn: "active" while it runs, "blocked" on the user, "idle" once it ended.
   tempo: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  // When the session last finished, was stopped or failed.
+  lastTerminalAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
   // What the session started in the background (subagents, shells); an entry without `doneAt` is still running.
   fan: Schema.optionalKey(Schema.NullOr(Schema.Array(Schema.Struct({
     kind: Schema.optionalKey(Schema.String), label: Schema.optionalKey(Schema.NullOr(Schema.String)), doneAt: Schema.optionalKey(Schema.NullOr(Schema.Number)),
@@ -256,13 +258,18 @@ export const claudeSessions = (m: Machine, rec: HostRecord): Effect.Effect<Sessi
           unprompted ? "idle"
           : proc === "waiting" || (tempo ? tempo === "blocked" : e.state === "blocked") ? "needs"
           // A turn that ended with subagents out is woken by their results; a shell may never finish.
-          : proc === "busy" && (tempo !== "idle" || agents.length) ? "working"
+          // Busy between turns with nothing of its own running is Claude at work on the session
+          // itself (compacting): it flips \`state\` back to "working" but never touches the tempo.
+          : proc === "busy" && (tempo !== "idle" || agents.length || (e.state === "working" && !shells.length)) ? "working"
           : e.state === "done" ? "done"
           : e.state === "failed" ? "failed"
           : e.state === "interrupted" || e.state === "stopped" || e.state === "killed" ? "interrupted"
           : "idle";
         // The job's last note (what it is doing, or where it left off).
         const detail = status === "needs" ? (job?.needs ?? e.waitingFor ?? "waiting") : unprompted ? "" : (job?.detail ?? "");
+        // Attaching a client rewrites state.json, so its mtime would make an old finished session
+        // look just touched (and reset its archive age). A session at rest dates from when it ended.
+        const ended = status === "working" || status === "needs" ? NaN : Date.parse(job?.lastTerminalAt ?? "");
         const transcript = c.transcripts.get(e.sessionId);
         const context = transcript && claudeContext(transcript.text);
         const bg = e.kind === "background" && e.id;
@@ -283,7 +290,7 @@ export const claudeSessions = (m: Machine, rec: HostRecord): Effect.Effect<Sessi
           context: context?.usage,
           detail,
           model: context?.model ?? "",
-          updatedAt: raw?.mtime ?? e.startedAt ?? 0,
+          updatedAt: (Number.isNaN(ended) ? raw?.mtime : ended) ?? e.startedAt ?? 0,
           archived: false,
           // A finished background session keeps its process, and with it any /loop or wakeup that can
           // start it again. Interactive sessions belong to their terminal.

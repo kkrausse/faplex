@@ -4,6 +4,7 @@ import { parseArgs } from "node:util";
 import pkg from "../package.json";
 import { command } from "./procs.ts";
 import { HARNESSES, parseKey, type Harness } from "./session.ts";
+import { message } from "./errors.ts";
 
 const HELP = `faplex ${pkg.version} · one list for Claude Code, Codex and OpenCode sessions across machines
 
@@ -23,10 +24,14 @@ For other programs (every machine in the config file):
                        ctrl+] or ← at an empty prompt. --open is the session's
                        \`open\` from \`watch\`: it attaches at once, without listing
   faplex new --machine <id> --harness <${HARNESSES.join("|")}>
-             [--dir <dir>] [--prompt <text>] [--tag <tag>]... [--background]
-                       start a session and open it like \`open\`; tags are listed
-                       with it by \`watch\`. --background returns once it is
-                       running instead of opening it
+             [--dir <dir>] [--prompt <text> | --typed <text>] [--tag <tag>]... [--label <text>]
+             [--meta <key>=<value>]... [--background]
+                       start a session and open it like \`open\`. tags, the
+                       label and the metadata are listed with it by \`watch\`;
+                       the label (else the first tag) shows as a badge on its
+                       row. --background returns once it is running instead
+                       of opening it. --typed puts text in the input box,
+                       unsent, for the user to finish
   faplex ls [--json] [--all]
                        print the session list once, newest first: one line per
                        session, or a JSON array. --all includes archived ones
@@ -47,7 +52,7 @@ export type Command =
   | { kind: "dashboard"; hosts: string[] }
   | { kind: "watch" }
   | { kind: "open"; key: string; open?: { cmd: string[]; cwd: string } }
-  | { kind: "new"; machine: string; harness: Harness; dir?: string; prompt?: string; tags: string[]; background: boolean }
+  | { kind: "new"; machine: string; harness: Harness; dir?: string; prompt?: string; typed?: string; tags: string[]; label?: string; meta: Record<string, string>; background: boolean }
   | { kind: "ls"; json: boolean; all: boolean }
   | { kind: "tail"; key: string; n: number; json: boolean }
   | { kind: "send"; key: string; text?: string };
@@ -88,15 +93,21 @@ export function parseCommand(args: string[]): Command {
     try {
       ({ values } = parseArgs({
         args: args.slice(1),
-        options: { machine: { type: "string" }, harness: { type: "string" }, dir: { type: "string" }, prompt: { type: "string" }, tag: { type: "string", multiple: true }, background: { type: "boolean" } },
+        options: { machine: { type: "string" }, harness: { type: "string" }, dir: { type: "string" }, prompt: { type: "string" }, typed: { type: "string" }, tag: { type: "string", multiple: true }, label: { type: "string" }, meta: { type: "string", multiple: true }, background: { type: "boolean" } },
       }));
     } catch (e) {
-      return usage(e instanceof Error ? e.message : String(e));
+      return usage(message(e));
     }
     const harness = values.harness as Harness;
     if (!values.machine) usage("new needs --machine");
     if (!HARNESSES.includes(harness)) usage(`new needs --harness, one of ${HARNESSES.join(", ")}`);
-    return { kind: "new", machine: values.machine!, harness, dir: values.dir, prompt: values.prompt?.trim() || undefined, tags: values.tag ?? [], background: values.background ?? false };
+    const meta: Record<string, string> = {};
+    for (const pair of values.meta ?? []) {
+      const at = pair.indexOf("=");
+      if (at < 1) usage(`--meta takes key=value, got ${JSON.stringify(pair)}`);
+      meta[pair.slice(0, at)] = pair.slice(at + 1);
+    }
+    return { kind: "new", machine: values.machine!, harness, dir: values.dir, prompt: values.prompt?.trim() || undefined, typed: values.typed || undefined, tags: values.tag ?? [], label: values.label?.trim() || undefined, meta, background: values.background ?? false };
   }
   if (args[0] === "ls") {
     const rest = args.slice(1);

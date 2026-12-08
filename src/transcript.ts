@@ -4,7 +4,7 @@
 // service's message list. Codex isn't read yet.
 import { Effect } from "effect";
 import type { Command } from "./cli.ts";
-import { fail } from "./errors.ts";
+import { fail, message } from "./errors.ts";
 import { exec, q, sh, type Machine } from "./machines.ts";
 import { parseKey } from "./session.ts";
 
@@ -105,7 +105,7 @@ export async function tail(machine: (id: string) => Machine, cmd: Extract<Comman
     const m = machine(k.machine);
     messages = await Effect.runPromise(k.harness === "claude" ? claudeTail(m, k.id) : opencodeTail(m, k.id));
   } catch (e) {
-    process.stderr.write(`faplex: ${e instanceof Error ? e.message : String(e)}\n`);
+    process.stderr.write(`faplex: ${message(e)}\n`);
     return 1;
   }
   // --json: whole messages, for programs (faplex-web's reading view), as one JSON array.

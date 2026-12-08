@@ -27,4 +27,7 @@ export const decodeValue = <S extends Schema.Top & { readonly DecodingServices: 
     decode(value).pipe(Effect.mapError((e) => fail("decode", `${what}: ${firstLine(e.message)}`)));
 };
 
+/** What to say about anything thrown. */
+export const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
 export const firstLine = (s: string) => s.trim().split("\n")[0] ?? "";

@@ -4,6 +4,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { Schema } from "effect";
+import { message } from "./errors.ts";
 
 export interface Machine {
   readonly id: string;
@@ -40,7 +41,7 @@ const positive = (description: string, standard: number) =>
 
 const MachineSchema = Schema.Struct({
   id: text("Name shown in the list. Defaults to `ssh`, or to `local` for the entry without `ssh`."),
-  short: text("Shorter name for list rows; the footer and the new-session picker keep `id`."),
+  short: text("Shorter name for list rows; the footer and the new-session picker keep `id`. Empty hides the name there."),
   ssh: text("Alias or host from your ssh config (key auth; faplex never prompts). The entry without it is this machine."),
   dir: text("Default start directory for new sessions there (default `~`)."),
   path: Schema.optionalKey(Schema.Array(Schema.String).annotate({ description: "Extra PATH entries on the host. `~/.local/bin`, `~/.bun/bin` and `~/.opencode/bin` are always added." })),
@@ -50,8 +51,8 @@ const MachineSchema = Schema.Struct({
 export const ConfigSchema = Schema.Struct({
   $schema: Schema.optionalKey(Schema.String),
   machines: Schema.optionalKey(Schema.Array(MachineSchema).annotate({ description: "Machines to list besides this one. This machine is always listed; an entry without `ssh` names or configures it." })),
-  archiveAfterHours: positive("A finished session untouched for this many hours moves to Archived: how quickly Finished empties.", 24),
-  keepArchiveAfterHours: positive("archiveAfterHours for a session tagged `keep` (faplex new --tag keep), in `watch` and `ls`.", 120),
+  archiveAfterHours: positive("A finished session untouched for this many hours moves to Archived: how quickly Finished empties.", 504),
+  keepArchiveAfterHours: positive("archiveAfterHours for a session tagged `keep` (faplex new --tag keep), in `watch` and `ls`.", 1008),
   closeHiddenAfterMinutes: positive("A session client not shown for this many minutes is closed. The agent carries on in its daemon.", 15),
   uploadDrops: Schema.optionalKey(
     Schema.Boolean.annotate({
@@ -92,7 +93,7 @@ function read(file: string | undefined): typeof ConfigSchema.Type {
   try {
     return Schema.decodeUnknownSync(ConfigSchema)(file === MACHINES_FILE ? { machines: json } : json);
   } catch (e) {
-    throw bad(file, issue(e instanceof Error ? e.message : String(e)));
+    throw bad(file, issue(message(e)));
   }
 }
 
@@ -113,8 +114,8 @@ export function loadConfig(hosts: readonly string[] = []): Config {
   if (twice) throw bad(file ?? CONFIG_FILE, `machines: "${twice.id}" is there twice (give one of them another id)`);
   return {
     machines,
-    archiveAfterMs: (raw.archiveAfterHours ?? 24) * 3600_000,
-    keepArchiveAfterMs: (raw.keepArchiveAfterHours ?? 120) * 3600_000,
+    archiveAfterMs: (raw.archiveAfterHours ?? 504) * 3600_000,
+    keepArchiveAfterMs: (raw.keepArchiveAfterHours ?? 1008) * 3600_000,
     closeHiddenAfterMs: (raw.closeHiddenAfterMinutes ?? 15) * 60_000,
     uploadDrops: raw.uploadDrops ?? false,
     opencodeMini: raw.opencodeMini ?? false,
