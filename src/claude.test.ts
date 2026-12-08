@@ -7,7 +7,7 @@ import { claudeSessions, type HostRecord } from "./claude.ts";
 const row = (state: string, job: object) => {
   const entry = { pid: 1, id: "j1", sessionId: "s1", kind: "background", cwd: "/w", status: "busy", state };
   const rec: HostRecord = { archive: "", claude: { missing: false, code: 0, out: JSON.stringify([entry]),
-    jobs: new Map([["j1", { mtime: 0, text: JSON.stringify(job) }]]), transcripts: new Map() } };
+    jobs: new Map([["j1", { mtime: 0, text: JSON.stringify(job) }]]), transcripts: new Map(), opencodePids: new Set() } };
   return Effect.runPromise(claudeSessions({ id: "m", ssh: "m" }, rec)).then((s) => s[0]!);
 };
 const shell = { kind: "shell", label: "bun run dev", startedAt: 1 };

@@ -5,6 +5,10 @@
 // subagents), and from each listed session's transcript its last response's usage line plus how
 // many subagent transcripts sit next to it. Files are re-sent only when their mtime changes. The same loop runs locally, so local and remote
 // are one code path. A host with no claude still runs the loop for its archive marks.
+// It also names the pids of Claude processes OpenCode started (its Claude Code provider runs the CLI
+// through the Agent SDK): `claude agents` lists each as an interactive session, but OpenCode's own
+// row already is that conversation, so they are left out. Only the pid's ~/.claude/sessions file
+// says who started it ("entrypoint"); `claude agents --json` doesn't.
 import { Effect, Schema, Stream } from "effect";
 import { decodeJson, fail, firstLine, type SourceError } from "./errors.ts";
 import { exec, lines, type Machine } from "./machines.ts";
@@ -35,6 +39,7 @@ rec() {
   echo "@@archive" || exit; cat "${ARCHIVE_FILE}" 2>/dev/null; echo
   if command -v claude >/dev/null 2>&1; then
     out=$(claude agents --json --all 2>&1); echo "@@claude $?"; printf '%s\\n' "$out"
+    echo "@@opencode"; grep -l '"entrypoint": *"opencode"' "$HOME"/.claude/sessions/*.json 2>/dev/null
     set --
     for id in $(printf '%s\\n' "$out" | sed -n 's/^ *"id": *"\\([A-Za-z0-9_-]*\\)".*/\\1/p'); do
       [ -f "$J/$id/state.json" ] && set -- "$@" "$J/$id/state.json"
@@ -94,13 +99,20 @@ type Transcript = Job & { subagents: number };
 /** One tick of a host's loop. Job and transcript texts carry over from earlier records when unchanged. */
 export type HostRecord = {
   archive: string;
-  claude: { missing: true } | { missing: false; code: number; out: string; jobs: ReadonlyMap<string, Job>; transcripts: ReadonlyMap<string, Transcript> };
+  claude: { missing: true } | {
+    missing: false; code: number; out: string; jobs: ReadonlyMap<string, Job>; transcripts: ReadonlyMap<string, Transcript>;
+    /** Pids of the Claude processes OpenCode started. */
+    opencodePids: ReadonlySet<number>;
+  };
 };
 
 type Pending = { text: string[] | string };
-type Draft = { archive: string[]; head?: string; out: string[]; jobs: Map<string, Pending & { mtime: number }>; transcripts: Map<string, Pending & { mtime: number; subagents: number }> };
-type Acc = { cur?: Draft; section?: "archive" | "claude" | Pending; prevJobs: Map<string, Job>; prevTranscripts: Map<string, Transcript> };
+type Draft = { archive: string[]; head?: string; out: string[]; opencode: string[]; jobs: Map<string, Pending & { mtime: number }>; transcripts: Map<string, Pending & { mtime: number; subagents: number }> };
+type Acc = { cur?: Draft; section?: "archive" | "claude" | "opencode" | Pending; prevJobs: Map<string, Job>; prevTranscripts: Map<string, Transcript> };
 const joined = (p: Pending) => (typeof p.text === "string" ? p.text : p.text.join("\n"));
+
+/** `.../sessions/123.json` → 123. */
+const pidsOf = (files: readonly string[]) => new Set(files.map((f) => Number(f.match(/(\d+)\.json$/)?.[1])).filter((n) => n > 0));
 
 function step(acc: Acc, line: string): readonly [Acc, HostRecord[]] {
   if (!line.startsWith("@@")) {
@@ -108,13 +120,15 @@ function step(acc: Acc, line: string): readonly [Acc, HostRecord[]] {
     if (!c || !s) return [acc, []];
     if (s === "archive") c.archive.push(line);
     else if (s === "claude") c.out.push(line);
+    else if (s === "opencode") c.opencode.push(line);
     else (s.text as string[]).push(line);
     return [acc, []];
   }
   const [tag, a, b, same, sameCtx] = line.split(" ");
-  const c: Draft = (acc.cur ??= { archive: [], out: [], jobs: new Map(), transcripts: new Map() });
+  const c: Draft = (acc.cur ??= { archive: [], out: [], opencode: [], jobs: new Map(), transcripts: new Map() });
   if (tag === "@@archive") acc.section = "archive";
   else if (tag === "@@claude") (c.head = a), (acc.section = "claude");
+  else if (tag === "@@opencode") acc.section = "opencode";
   else if (tag === "@@job" && a) {
     const prev = acc.prevJobs.get(a);
     const job = { mtime: Number(b) * 1000, text: same && prev ? prev.text : [] };
@@ -134,7 +148,7 @@ function step(acc: Acc, line: string): readonly [Acc, HostRecord[]] {
     const transcripts = new Map([...c.transcripts].map(([id, t]) => [id, { mtime: t.mtime, subagents: t.subagents, text: joined(t) }]));
     const rec: HostRecord = {
       archive: c.archive.join("\n"),
-      claude: c.head === "missing" || c.head === undefined ? { missing: true } : { missing: false, code: Number(c.head), out: c.out.join("\n"), jobs, transcripts },
+      claude: c.head === "missing" || c.head === undefined ? { missing: true } : { missing: false, code: Number(c.head), out: c.out.join("\n"), jobs, transcripts, opencodePids: pidsOf(c.opencode) },
     };
     return [{ prevJobs: jobs, prevTranscripts: transcripts }, [rec]];
   }
@@ -155,6 +169,8 @@ export const hostFeed = (m: Machine, setRefresh: (refresh: (() => void) | undefi
 
 const Entry = Schema.Struct({
   id: Schema.optionalKey(Schema.String),
+  // Interactive sessions only: the live process.
+  pid: Schema.optionalKey(Schema.Number),
   sessionId: Schema.String,
   kind: Schema.String,
   cwd: Schema.String,
@@ -217,7 +233,7 @@ export const claudeSessions = (m: Machine, rec: HostRecord): Effect.Effect<Sessi
     // Older Claude Code (before background agents) has no `agents --json`.
     if (c.code !== 0 && /unknown option '--json'/.test(c.out)) return yield* fail("unsupported", "claude too old for agents --json");
     if (c.code !== 0) return yield* fail("failed", `claude agents: ${firstLine(c.out) || `exit ${c.code}`}`);
-    const entries = yield* decodeEntries(c.out);
+    const entries = (yield* decodeEntries(c.out)).filter((e) => e.pid === undefined || !c.opencodePids.has(e.pid));
     return yield* Effect.forEach(entries, (e) =>
       Effect.gen(function* () {
         const raw = e.id ? c.jobs.get(e.id) : undefined;
